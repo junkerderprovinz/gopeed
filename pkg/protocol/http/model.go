@@ -11,6 +11,11 @@ type ReqExtra struct {
 	// gets the same method, headers and body as the URL, and must answer a
 	// range request with 206.
 	Mirrors []string `json:"mirrors"`
+	// Once is set for a link that answers a single request, as a free
+	// hoster's often does, and turns away every later one. The file is then
+	// read whole from the response the resolve opened, without ranges, so the
+	// download cannot resume part way.
+	Once bool `json:"once"`
 }
 
 type OptsExtra struct {

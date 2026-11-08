@@ -399,7 +399,7 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 	acceptRanges := resp.Header.Get(base.HttpHeaderAcceptRanges)
 	contentRange := resp.Header.Get(base.HttpHeaderContentRange)
 	if acceptRanges == base.HttpHeaderBytes || strings.HasPrefix(contentRange, base.HttpHeaderBytes) {
-		res.Range = true
+		res.Range = !f.once()
 	}
 
 	// Get content length from Content-Length header
@@ -1057,6 +1057,13 @@ func (f *Fetcher) runConnection(conn *connection) {
 		retries++
 		time.Sleep(retryDelay)
 	}
+}
+
+// once reports whether the link answers a single request, which only a
+// download without ranges reads to the end (see fhttp.ReqExtra.Once).
+func (f *Fetcher) once() bool {
+	extra, ok := f.meta.Req.Extra.(*fhttp.ReqExtra)
+	return ok && extra.Once
 }
 
 // sourceCount is the number of URLs the file can be fetched from: the
