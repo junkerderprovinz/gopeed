@@ -7,8 +7,6 @@ import (
 
 	"github.com/GopeedLab/gopeed/internal/controller"
 	"github.com/GopeedLab/gopeed/internal/fetcher"
-	"github.com/GopeedLab/gopeed/internal/protocol/bt"
-	"github.com/GopeedLab/gopeed/internal/protocol/ed2k"
 	"github.com/GopeedLab/gopeed/internal/protocol/http"
 	"github.com/GopeedLab/gopeed/pkg/base"
 	"github.com/GopeedLab/gopeed/pkg/util"
@@ -176,16 +174,19 @@ type DownloaderConfig struct {
 	*base.DownloaderStoreConfig
 }
 
+// DefaultFetchManagers returns the protocols of a config without
+// FetchManagers: HTTP only. BitTorrent and eD2k come from pkg/download/btfetch
+// and pkg/download/ed2kfetch, so that only a program using them links them.
+func DefaultFetchManagers() []fetcher.FetcherManager {
+	return []fetcher.FetcherManager{new(http.FetcherManager)}
+}
+
 func (cfg *DownloaderConfig) Init() *DownloaderConfig {
 	if cfg.Controller == nil {
 		cfg.Controller = controller.NewController()
 	}
 	if len(cfg.FetchManagers) == 0 {
-		cfg.FetchManagers = []fetcher.FetcherManager{
-			new(http.FetcherManager),
-			new(bt.FetcherManager),
-			new(ed2k.FetcherManager),
-		}
+		cfg.FetchManagers = DefaultFetchManagers()
 	}
 	if cfg.RefreshInterval == 0 {
 		cfg.RefreshInterval = 350

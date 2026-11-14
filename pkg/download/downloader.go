@@ -1904,7 +1904,10 @@ func (b *boot) Create(opts *base.Options) (string, error) {
 	}, opts)
 }
 
-func Boot() *boot {
+// Boot sets up the default downloader with HTTP and the given protocols,
+// such as btfetch.New().
+func Boot(fms ...fetcher.FetcherManager) *boot {
+	defaultDownloader.cfg.FetchManagers = append(defaultDownloader.cfg.FetchManagers, fms...)
 	err := defaultDownloader.Setup()
 	if err != nil {
 		panic(err)

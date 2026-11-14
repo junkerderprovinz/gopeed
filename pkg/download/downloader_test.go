@@ -10,6 +10,7 @@ import (
 	gohttp "net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -435,6 +436,18 @@ func TestDownloader_StoreAndRestore(t *testing.T) {
 	}
 
 	downloader.Clear()
+}
+
+func TestDownloader_LinksNoBitTorrentOrEd2kByDefault(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", ".").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dep := range []string{"github.com/anacrolix/", "github.com/monkeyWie/goed2k"} {
+		if bytes.Contains(out, []byte(dep)) {
+			t.Errorf("pkg/download depends on %s, which only btfetch and ed2kfetch may pull in", dep)
+		}
+	}
 }
 
 func TestDownloader_Protocol_Config(t *testing.T) {
@@ -2533,7 +2546,9 @@ func TestDownloader_AutoTorrent(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	// Create downloader
-	downloader := NewDownloader(nil)
+	downloader := NewDownloader(&DownloaderConfig{
+		FetchManagers: append(DefaultFetchManagers(), new(bt.FetcherManager)),
+	})
 	if err := downloader.Setup(); err != nil {
 		t.Fatal(err)
 	}
@@ -2622,7 +2637,9 @@ func TestDownloader_AutoTorrentWithDelete(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	// Create downloader
-	downloader := NewDownloader(nil)
+	downloader := NewDownloader(&DownloaderConfig{
+		FetchManagers: append(DefaultFetchManagers(), new(bt.FetcherManager)),
+	})
 	if err := downloader.Setup(); err != nil {
 		t.Fatal(err)
 	}

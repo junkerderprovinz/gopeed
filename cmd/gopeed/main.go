@@ -8,6 +8,8 @@ import (
 	"github.com/GopeedLab/gopeed/internal/fetcher"
 	"github.com/GopeedLab/gopeed/pkg/base"
 	"github.com/GopeedLab/gopeed/pkg/download"
+	"github.com/GopeedLab/gopeed/pkg/download/btfetch"
+	"github.com/GopeedLab/gopeed/pkg/download/ed2kfetch"
 	"github.com/GopeedLab/gopeed/pkg/protocol/http"
 	"github.com/GopeedLab/gopeed/pkg/util"
 )
@@ -19,7 +21,7 @@ func main() {
 
 	var wg sync.WaitGroup
 	wg.Add(1)
-	_, err := download.Boot().
+	_, err := download.Boot(btfetch.New(), ed2kfetch.New()).
 		URL(args.url).
 		Listener(func(event *download.Event) {
 			if event.Key == download.EventKeyProgress {
