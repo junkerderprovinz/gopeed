@@ -20,6 +20,7 @@ This branch is the gopeed that [KnightLoader](https://github.com/junkerderprovin
 - Locking for an HTTP download's connection list, which saving the task reads while the download loop adds to it.
 - An HTTP download restored from a saved task starts at once. Upstream first waits ten seconds for a prefetch that only a fresh resolve starts.
 - A torrent whose file path leaves the torrent's own folder is refused when its file list arrives. The storage would only keep such a file inside the download folder, and it creates the empty files of a torrent at that moment, before the caller sees the list.
+- A downloader speaks only HTTP unless the caller adds more: `FetchManagers: append(download.DefaultFetchManagers(), btfetch.New(), ed2kfetch.New())`, or `download.Boot(btfetch.New(), ed2kfetch.New())`. A program that imports only `pkg/download` and the HTTP packages links neither anacrolix/torrent nor goed2k, so `go mod tidy` leaves both out of its `go.mod`. A test in `pkg/download` fails if a rebase brings either back into that package. gopeed's own server, desktop and mobile builds (`pkg/rest`) and its CLI add both.
 
 KnightLoader pins the branch with a `replace` directive in its `go.mod` that points at a commit here. Because this is the fork's default branch, Renovate in KnightLoader proposes the new head whenever the branch moves.
 
