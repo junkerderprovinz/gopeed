@@ -1338,6 +1338,12 @@ func (d *Downloader) doStart(task *Task) (err error) {
 		task.lock.Lock()
 		defer task.lock.Unlock()
 
+		// A pause that came after this start can take the lock first. Starting
+		// the fetcher then would leave a paused task downloading.
+		if task.getStatus() != base.DownloadStatusRunning {
+			return nil
+		}
+
 		d.triggerOnStart(task)
 		if task.Meta.Res == nil {
 			err := task.fetcher.Resolve(task.Meta.Req, task.Meta.Opts)

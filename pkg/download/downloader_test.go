@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1058,10 +1059,11 @@ func TestDownloader_PauseWhileStarting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The start and the pause handler take turns on the task, in either order.
+	// The pause can take the task before the start handler does, which then
+	// leaves it alone, so only the pause is certain.
 	seen := map[EventKey]bool{}
 	timeout := time.After(time.Minute)
-	for !seen[EventKeyStart] || !seen[EventKeyPause] {
+	for !seen[EventKeyPause] {
 		select {
 		case key := <-events:
 			if key == EventKeyError {
@@ -1075,6 +1077,108 @@ func TestDownloader_PauseWhileStarting(t *testing.T) {
 
 	if err := downloader.Delete(&TaskFilter{IDs: []string{id}}, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// startHandlersDone waits until no start handler is running or waiting for
+// its task.
+func startHandlersDone(t *testing.T) {
+	t.Helper()
+	timeout := time.After(time.Minute)
+	for {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		if !strings.Contains(string(buf[:n]), "download.(*Downloader).doStart.func") {
+			return
+		}
+		select {
+		case <-timeout:
+			t.Fatal("a start handler is still running")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestDownloader_PauseThatOvertakesTheStartKeepsTheTaskPaused(t *testing.T) {
+	server := startTestDataServer(time.Second)
+	defer server.Close()
+
+	var mu sync.Mutex
+	var starts int
+	events := make(chan EventKey, 16)
+	downloader := newStorelessDownloader(0)
+	downloader.Listener(func(event *Event) {
+		if event.Key == EventKeyStart {
+			mu.Lock()
+			starts++
+			mu.Unlock()
+		}
+		if event.Key == EventKeyStart || event.Key == EventKeyPause || event.Key == EventKeyError {
+			events <- event.Key
+		}
+	})
+	if err := downloader.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	defer downloader.Close()
+
+	id, err := downloader.CreateDirect(&base.Request{URL: server.URL + "/test.data"}, &base.Options{
+		Path: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(want EventKey) {
+		t.Helper()
+		timeout := time.After(time.Minute)
+		for {
+			select {
+			case key := <-events:
+				if key == EventKeyError {
+					t.Fatal("task failed")
+				}
+				if key == want {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("no %s event", want)
+			}
+		}
+	}
+	waitFor(EventKeyStart)
+	if err := downloader.Pause(&TaskFilter{IDs: []string{id}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(EventKeyPause)
+
+	// With the task held, the start and the pause after it both wait for it,
+	// and whichever handler runs first, the pause is the later wish.
+	task := downloader.GetTask(id)
+	task.lock.Lock()
+	if err := downloader.Continue(&TaskFilter{IDs: []string{id}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := downloader.Pause(&TaskFilter{IDs: []string{id}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	before := starts
+	mu.Unlock()
+	task.lock.Unlock()
+	waitFor(EventKeyPause)
+	startHandlersDone(t)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if starts != before {
+		t.Error("the task started after the pause that came later")
+	}
+	if status := task.getStatus(); status != base.DownloadStatusPause {
+		t.Errorf("status = %s, want pause", status)
 	}
 }
 
