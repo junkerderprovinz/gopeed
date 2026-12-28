@@ -123,6 +123,9 @@ func (f *Fetcher) buildRequestWithURL(ctx context.Context, req *base.Request, us
 	if err != nil {
 		return
 	}
+	if link, err := url.Parse(f.meta.Req.URL); err != nil || !keepsHeaders(link, httpReq.URL) {
+		leaveHeaders(headers)
+	}
 	httpReq.Header = headers
 	if host := headers.Get(base.HttpHeaderHost); host != "" {
 		httpReq.Host = host
@@ -228,8 +231,49 @@ func (f *Fetcher) buildClientWithTimeout(timeout time.Duration) *http.Client {
 	}
 	jar, _ := cookiejar.New(nil)
 	return &http.Client{
-		Transport: transport,
-		Jar:       jar,
+		Transport:     transport,
+		Jar:           jar,
+		CheckRedirect: f.checkRedirect,
+	}
+}
+
+// maxRedirects is where net/http's own rule stops too.
+const maxRedirects = 10
+
+func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if link, err := url.Parse(f.meta.Req.URL); err != nil || !keepsHeaders(link, req.URL) {
+		leaveHeaders(req.Header)
+	}
+	return nil
+}
+
+// keepsHeaders reports whether a request to another URL may carry the headers
+// set for link. It is the rule net/http has for cookies and logins, the same
+// host or one below it, and never from https to plain http.
+func keepsHeaders(link, to *url.URL) bool {
+	if link.Scheme == "https" && to.Scheme != "https" {
+		return false
+	}
+	from, host := strings.ToLower(link.Hostname()), strings.ToLower(to.Hostname())
+	if from == host {
+		return true
+	}
+	return net.ParseIP(host) == nil && strings.HasSuffix(host, "."+from)
+}
+
+// leaveHeaders drops every header that can hold a login. A site may name its
+// key anything, so the ones without which a request fails are listed instead.
+func leaveHeaders(h http.Header) {
+	for name := range h {
+		switch name {
+		case base.HttpHeaderRange, base.HttpHeaderUserAgent,
+			"Accept", "Accept-Language", "Content-Type", "If-Range", "Referer":
+		default:
+			h.Del(name)
+		}
 	}
 }
 
