@@ -439,6 +439,12 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 		}
 	}
 
+	// Without the size there are no ranges to share out. The file is read whole,
+	// and a resume starts over rather than at a range nobody knows the end of.
+	if res.Size == 0 {
+		res.Range = false
+	}
+
 	// Parse last modified time
 	var lastModifiedTime *time.Time
 	lastModified := resp.Header.Get(base.HttpHeaderLastModified)
@@ -1567,6 +1573,11 @@ func (f *Fetcher) runConnectionWithResolveResp(conn *connection) {
 			// Reading from resolve response failed: treat as transient (do not count as fail)
 			f.connMu.Lock()
 			conn.State = connFailed
+			if f.meta.Res.Size == 0 {
+				// The caller cannot see from the size that bytes are missing.
+				conn.failed = true
+				conn.lastErr = err
+			}
 			f.connMu.Unlock()
 			return
 		}
