@@ -1,6 +1,6 @@
 # The knightloader branch
 
-This branch is the gopeed that [KnightLoader](https://github.com/junkerderprovinz/knightloader) builds against: the latest gopeed release plus the changes KnightLoader needs.
+This branch is the gopeed that [KnightLoader](https://github.com/junkerderprovinz/knightloader) builds against: gopeed v1.9.3 plus the changes KnightLoader needs and the HTTP fixes of later releases.
 
 - Locking for the task list and for task status and progress, which the downloader's own goroutines read while other calls change them.
 - Mirror URLs for an HTTP download (`ReqExtra.Mirrors`). A ranged download spreads its connections over the URL and its mirrors, and moves a connection to another source when its own refuses it or keeps failing. No source holds more than its even share of the connections, so the connections of a dead source wait rather than crowd onto the others.
@@ -11,7 +11,7 @@ This branch is the gopeed that [KnightLoader](https://github.com/junkerderprovin
 - An HTTP download restored from a saved task starts at once. Upstream first waits ten seconds for a prefetch that only a fresh resolve starts.
 - Request headers stay on the link's own host when it redirects to another one.
 - A torrent whose file path leaves the torrent's own folder is refused when its file list arrives. The storage would only keep such a file inside the download folder, and it creates the empty files of a torrent at that moment, before the caller sees the list.
-- A downloader speaks only HTTP unless the caller adds more: `FetchManagers: append(download.DefaultFetchManagers(), btfetch.New(), ed2kfetch.New())`, or `download.Boot(btfetch.New(), ed2kfetch.New())`. A program that imports only `pkg/download` and the HTTP packages links neither anacrolix/torrent nor goed2k, so `go mod tidy` leaves both out of its `go.mod`. A test in `pkg/download` fails if a rebase brings either back into that package. gopeed's own server, desktop and mobile builds (`pkg/rest`) and its CLI add both.
+- A downloader speaks only HTTP unless the caller adds more: `FetchManagers: append(download.DefaultFetchManagers(), btfetch.New(), ed2kfetch.New())`, or `download.Boot(btfetch.New(), ed2kfetch.New())`. A program that imports only `pkg/download` and the HTTP packages links neither anacrolix/torrent nor goed2k, so `go mod tidy` leaves both out of its `go.mod`. A test in `pkg/download` fails if a change brings either back into that package. gopeed's own server, desktop and mobile builds (`pkg/rest`) and its CLI add both.
 
 Apart from the path check, BitTorrent is gopeed's own. KnightLoader hands its torrents to qBittorrent.
 
@@ -19,7 +19,9 @@ KnightLoader pins the branch with a `replace` directive in its `go.mod` that poi
 
 ## Fixes from newer gopeed versions
 
-The branch already has these fixes that gopeed made after the release it is based on. When a rebase onto a newer release conflicts in one of them, take upstream's version and keep the test.
+Read up to: v2.0.0
+
+The branch has these fixes that gopeed made after v1.9.3.
 
 - Taken over: a file extension for links whose URL has none (#1495, #1673), faster growth of the connection count (#1530) and HTML entities in file names (#1651).
 - An added extension is the usual one, `.jpg` and not `.jfif`, and a `text/plain` file such as `README` keeps its name (differs from #1673).
@@ -32,12 +34,8 @@ The branch already has these fixes that gopeed made after the release it is base
 - A read that times out ends its request and is over before its buffer is used again, and a pause ends a prefetch that hangs (#1597, #1606).
 - A task deleted while it starts or pauses stays deleted (#1658).
 
-## Staying on the latest release
+## Following gopeed
 
-`.github/workflows/knightloader-sync.yml` runs every Monday and can also be started by hand. It looks up the newest gopeed release tag (`vX.Y.Z`; pre-releases are skipped). If the branch is still based on an older release, the job rebases the commits above that release onto the new tag and runs `go vet ./...` plus the tests in `internal/protocol/http` (with `-race`) and `pkg/download` and the storage test in `internal/protocol/bt`. It force-pushes the branch only when all of them pass.
+The branch does not move onto newer releases, since KnightLoader uses only the HTTP downloads. `.github/workflows/gopeed-releases.yml` looks for a new release every Monday and fails until it has been read: port the fixes that touch HTTP downloads together with their tests, list them above and set "Read up to" to that release.
 
-When the rebase hits a conflict or a check fails, nothing is pushed. The workflow opens an issue named after the tag instead, or comments on it if one is already open. To fix it by hand, rebase onto the tag locally, resolve the conflict, run the same tests and push with `--force-with-lease`.
-
-## Why there are no gopeed workflows here
-
-The workflow token may not push a change to `.github/workflows`, and gopeed edits its own workflows in most releases. So this branch removes them, and the sync job keeps them out when a rebase brings them back.
+gopeed's own workflows are removed here, since they build and publish its apps.
