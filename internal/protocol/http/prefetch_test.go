@@ -62,3 +62,28 @@ func TestFetcher_PauseBeforeTheStartKeepsNoPrefetchProgress(t *testing.T) {
 		t.Fatal("the file differs from the source")
 	}
 }
+
+func TestFetcher_PauseInterruptsAStalledPrefetch(t *testing.T) {
+	stop := make(chan struct{})
+	srv := httptest.NewServer(gohttp.HandlerFunc(func(w gohttp.ResponseWriter, r *gohttp.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", "1048576")
+		w.Write(make([]byte, 64<<10))
+		w.(gohttp.Flusher).Flush()
+		select {
+		case <-stop:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(stop)
+
+	f := resolved(t, srv.URL, t.TempDir(), 64<<10)
+	started := time.Now()
+	if err := f.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("Pause() waited %v for a server that sends nothing", took)
+	}
+}

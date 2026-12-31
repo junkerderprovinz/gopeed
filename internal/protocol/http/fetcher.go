@@ -274,16 +274,17 @@ type Fetcher struct {
 	resolveDataPos atomic.Int64 // How many bytes downloaded during resolve
 
 	// Resolve response - kept open for one-time URLs
-	resolveResp     *http.Response
-	resolveRespLock sync.Mutex
+	resolveResp       *http.Response
+	resolveRespCancel context.CancelFunc // ends the request behind resolveResp
+	resolveRespLock   sync.Mutex
 
 	// Async prefetch during resolve phase
 	prefetchFile     *os.File      // Temporary file for prefetch data
 	prefetchFilePath string        // Path to temporary file
 	prefetchSize     atomic.Int64  // Bytes prefetched so far
-	prefetchDone     atomic.Bool   // Prefetch completed or stopped
 	prefetchErr      error         // Error during prefetch (if any)
 	prefetchStopCh   chan struct{} // Signal to stop prefetch
+	prefetchExitCh   chan struct{} // Closed when the prefetch goroutine exits
 
 	// Target file
 	file         *os.File
@@ -372,8 +373,10 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 
 	// Build HTTP request WITHOUT Range header (normal request)
 	// This allows the response to be reused for downloading (important for one-time URLs)
-	httpReq, err := f.buildRequest(context.TODO(), req)
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	httpReq, err := f.buildRequest(reqCtx, req)
 	if err != nil {
+		reqCancel()
 		f.setState(stateError)
 		return err
 	}
@@ -385,6 +388,7 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 	connStartTime := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		reqCancel()
 		f.setState(stateError)
 		return err
 	}
@@ -399,6 +403,7 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 
 	if resp.StatusCode != base.HttpCodeOK && resp.StatusCode != base.HttpCodePartialContent {
 		resp.Body.Close()
+		reqCancel()
 		f.setState(stateError)
 		return NewRequestError(resp.StatusCode)
 	}
@@ -462,7 +467,7 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 	// IMPORTANT: Keep the response body open for downloading in Start phase
 	// This is crucial for one-time URLs that can only be accessed once
 	f.resolveRespLock.Lock()
-	f.resolveResp = resp
+	f.resolveResp, f.resolveRespCancel = resp, reqCancel
 	f.resolveRespLock.Unlock()
 
 	f.setState(stateResolved)
@@ -476,6 +481,7 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 	// For non-range resources, the response will be used directly in Start
 	if res.Range && res.Size > 0 {
 		f.prefetchStopCh = make(chan struct{})
+		f.prefetchExitCh = make(chan struct{})
 		go f.asyncPrefetch()
 	}
 
@@ -490,13 +496,11 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 // asyncPrefetch downloads data in background during resolve phase
 // This data can be reused when Start is called to save time
 func (f *Fetcher) asyncPrefetch() {
-	defer func() {
-		f.prefetchDone.Store(true)
-	}()
+	defer close(f.prefetchExitCh)
 
 	// Get the resolve response
 	f.resolveRespLock.Lock()
-	resp := f.resolveResp
+	resp, cancel := f.resolveResp, f.resolveRespCancel
 	f.resolveRespLock.Unlock()
 
 	if resp == nil {
@@ -514,16 +518,11 @@ func (f *Fetcher) asyncPrefetch() {
 
 	defer func() {
 		// Close response body when prefetch stops
-		f.resolveRespLock.Lock()
-		if f.resolveResp != nil {
-			f.resolveResp.Body.Close()
-			f.resolveResp = nil
-		}
-		f.resolveRespLock.Unlock()
+		f.closeResolveResp()
 	}()
 
 	buf := make([]byte, 32*1024) // 32KB buffer
-	reader := NewTimeoutReader(resp.Body, readTimeout)
+	reader := NewTimeoutReader(resp.Body, readTimeout, cancel)
 
 	for {
 		select {
@@ -553,24 +552,43 @@ func (f *Fetcher) asyncPrefetch() {
 	}
 }
 
+// closeResolveResp closes the resolve response, if it is still held, and
+// releases its request.
+func (f *Fetcher) closeResolveResp() {
+	f.resolveRespLock.Lock()
+	defer f.resolveRespLock.Unlock()
+	if f.resolveResp == nil {
+		return
+	}
+	f.resolveResp.Body.Close()
+	f.resolveRespCancel()
+	f.resolveResp, f.resolveRespCancel = nil, nil
+}
+
+// stopPrefetch ends the prefetch and returns once its goroutine has exited. It
+// cancels the request, since a server that sends nothing would hold the
+// goroutine until the read times out. A restored fetcher never started one.
+func (f *Fetcher) stopPrefetch() {
+	if f.prefetchStopCh == nil {
+		return
+	}
+	f.resolveRespLock.Lock()
+	select {
+	case <-f.prefetchStopCh:
+	default:
+		close(f.prefetchStopCh)
+	}
+	if f.resolveRespCancel != nil {
+		f.resolveRespCancel()
+	}
+	f.resolveRespLock.Unlock()
+	<-f.prefetchExitCh
+}
+
 // stopPrefetchAndGetData stops the async prefetch and returns prefetched bytes
 // It also copies prefetched data to the target file
 func (f *Fetcher) stopPrefetchAndCopyData() int64 {
-	// Signal prefetch to stop (safely)
-	if f.prefetchStopCh != nil {
-		select {
-		case <-f.prefetchStopCh:
-			// Already closed
-		default:
-			close(f.prefetchStopCh)
-		}
-	}
-
-	// Wait for prefetch to finish (with timeout). A restored fetcher never
-	// started one.
-	for i := 0; f.prefetchStopCh != nil && i < 1000 && !f.prefetchDone.Load(); i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
+	f.stopPrefetch()
 
 	prefetched := f.prefetchSize.Load()
 	if prefetched == 0 {
@@ -704,12 +722,7 @@ func (f *Fetcher) doStart() error {
 		f.resolveDataPos.Store(prefetchedBytes)
 
 		// Also close resolve response if still open
-		f.resolveRespLock.Lock()
-		if f.resolveResp != nil {
-			f.resolveResp.Body.Close()
-			f.resolveResp = nil
-		}
-		f.resolveRespLock.Unlock()
+		f.closeResolveResp()
 	}
 
 	// Avoid request extra modified by extension
@@ -1243,7 +1256,10 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 	source := conn.source
 	f.connMu.Unlock()
 
-	httpReq, err := f.sourceRequest(conn.ctx, source)
+	reqCtx, reqCancel := context.WithCancel(conn.ctx)
+	defer reqCancel()
+
+	httpReq, err := f.sourceRequest(reqCtx, source)
 	if err != nil {
 		return err
 	}
@@ -1275,7 +1291,7 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 		// Check if this might be a redirect URL expiration error
 		// If so, try falling back to the original URL
 		if source == 0 && f.hasRedirectURL() && isRedirectExpiredError(originalErr) {
-			fallbackResp, fallbackErr := f.tryFallbackToOriginalURL(conn.ctx, client, rangeStart, rangeEnd)
+			fallbackResp, fallbackErr := f.tryFallbackToOriginalURL(reqCtx, client, rangeStart, rangeEnd)
 			if fallbackErr == nil && fallbackResp != nil {
 				// Fallback succeeded, use this response instead
 				resp = fallbackResp
@@ -1313,7 +1329,7 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 		f.slowStart.onConnectSuccess()
 	}
 
-	reader := NewTimeoutReader(resp.Body, readTimeout)
+	reader := NewTimeoutReader(resp.Body, readTimeout, reqCancel)
 	for {
 		if conn.ctx.Err() != nil {
 			return conn.ctx.Err()
@@ -1399,8 +1415,8 @@ func (f *Fetcher) runConnectionWithResolveResp(conn *connection) {
 
 	// Get the resolve response
 	f.resolveRespLock.Lock()
-	resp := f.resolveResp
-	f.resolveResp = nil // Take ownership
+	resp, cancel := f.resolveResp, f.resolveRespCancel
+	f.resolveResp, f.resolveRespCancel = nil, nil // Take ownership
 	f.resolveRespLock.Unlock()
 
 	if resp == nil {
@@ -1409,6 +1425,7 @@ func (f *Fetcher) runConnectionWithResolveResp(conn *connection) {
 		return
 	}
 
+	defer cancel()
 	defer resp.Body.Close()
 
 	f.connMu.Lock()
@@ -1425,7 +1442,7 @@ func (f *Fetcher) runConnectionWithResolveResp(conn *connection) {
 	}
 
 	// Download data from resolve response
-	reader := NewTimeoutReader(resp.Body, readTimeout)
+	reader := NewTimeoutReader(resp.Body, readTimeout, cancel)
 	for {
 		if conn.ctx.Err() != nil {
 			return
@@ -1496,7 +1513,10 @@ func (f *Fetcher) runConnectionFallback(conn *connection) {
 		f.connMu.Unlock()
 
 		err := func() error {
-			httpReq, err := f.buildRequest(conn.ctx, f.meta.Req)
+			reqCtx, reqCancel := context.WithCancel(conn.ctx)
+			defer reqCancel()
+
+			httpReq, err := f.buildRequest(reqCtx, f.meta.Req)
 			if err != nil {
 				return err
 			}
@@ -1529,7 +1549,7 @@ func (f *Fetcher) runConnectionFallback(conn *connection) {
 				f.slowStart.onConnectSuccess()
 			}
 
-			reader := NewTimeoutReader(resp.Body, readTimeout)
+			reader := NewTimeoutReader(resp.Body, readTimeout, reqCancel)
 			for {
 				if conn.ctx.Err() != nil {
 					return conn.ctx.Err()
@@ -1998,15 +2018,7 @@ func (f *Fetcher) Pause() error {
 		f.resolveCancel()
 	}
 
-	// Stop prefetch if running
-	if f.prefetchStopCh != nil {
-		select {
-		case <-f.prefetchStopCh:
-			// Already closed
-		default:
-			close(f.prefetchStopCh)
-		}
-	}
+	f.stopPrefetch()
 
 	// Wait for downloadLoop to exit first (it will call wg.Wait internally)
 	if f.downloadLoopDone != nil {
@@ -2016,21 +2028,10 @@ func (f *Fetcher) Pause() error {
 	// Wait for all connection goroutines to stop
 	f.wg.Wait()
 
-	// Wait for prefetch to finish
-	for f.prefetchStopCh != nil && !f.prefetchDone.Load() {
-		time.Sleep(10 * time.Millisecond)
-	}
-
 	// Clean up prefetch file
 	f.cleanupPrefetchFile()
 
-	// Clean up resolve response if still held
-	f.resolveRespLock.Lock()
-	if f.resolveResp != nil {
-		f.resolveResp.Body.Close()
-		f.resolveResp = nil
-	}
-	f.resolveRespLock.Unlock()
+	f.closeResolveResp()
 
 	f.fileMu.Lock()
 	if f.file != nil {
