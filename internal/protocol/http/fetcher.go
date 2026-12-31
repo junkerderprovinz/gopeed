@@ -40,6 +40,9 @@ const (
 	quietAfter = 2 * time.Second
 )
 
+// errShortRange is a response that ended before the range it was asked for.
+var errShortRange = errors.New("the response ended before its range")
+
 // ============================================================================
 // State Machine
 // ============================================================================
@@ -256,6 +259,9 @@ type Fetcher struct {
 	// is closed when one lets go. Guarded by connMu.
 	sourceLoad  map[int]int
 	sourceFreed chan struct{}
+	// noRanges is set once the server has answered a range with the whole
+	// file, which leaves the download to one connection. Guarded by connMu.
+	noRanges bool
 
 	// Slow start controller
 	slowStart *slowStartController
@@ -741,6 +747,10 @@ func (f *Fetcher) doStart() error {
 	done := make(chan struct{})
 	f.downloadLoopDone = done
 
+	f.connMu.Lock()
+	f.noRanges = false
+	f.connMu.Unlock()
+
 	// Start download
 	f.setState(stateSlowStart)
 	go f.downloadLoop(done)
@@ -841,6 +851,12 @@ func (f *Fetcher) expandConnections() {
 	totalSize := f.meta.Res.Size
 
 	f.connMu.Lock()
+
+	if f.noRanges {
+		f.connMu.Unlock()
+		f.setState(stateSteady)
+		return
+	}
 
 	// For first batch (no existing connections), allocate the remaining file to first connection
 	if len(f.connections) == 0 {
@@ -1018,6 +1034,9 @@ func (f *Fetcher) runConnection(conn *connection) {
 
 		if errors.Is(err, context.Canceled) || conn.ctx.Err() != nil {
 			return
+		}
+		if errors.Is(err, errShortRange) {
+			continue
 		}
 
 		if re := extractRequestError(err); re != nil {
@@ -1236,6 +1255,48 @@ func (f *Fetcher) sourceRequest(ctx context.Context, s int) (*http.Request, erro
 	return f.buildRequestWithURL(ctx, &req, false)
 }
 
+// parseContentRange returns what a partial response says it holds: its first and last
+// byte, and the size of the file, -1 when the server does not know it.
+func parseContentRange(resp *http.Response) (start, end, size int64, ok bool) {
+	var total string
+	_, err := fmt.Sscanf(resp.Header.Get(base.HttpHeaderContentRange), "bytes %d-%d/%s", &start, &end, &total)
+	if err != nil || start < 0 || end < start {
+		return 0, 0, 0, false
+	}
+	if total == "*" {
+		return start, end, -1, true
+	}
+	size, err = strconv.ParseInt(total, 10, 64)
+	return start, end, size, err == nil && size > end
+}
+
+// checkRange makes sure that the body of resp belongs at start, where conn
+// writes it. A server that ignores ranges sends the whole file instead. The
+// only connection of a download then begins the file again with that response,
+// while beside others the response is refused, and so is one of another length,
+// which is an expired link's error page more often than the file.
+func (f *Fetcher) checkRange(conn *connection, resp *http.Response, start int64) error {
+	if resp.StatusCode == base.HttpCodePartialContent {
+		if got, _, size, ok := parseContentRange(resp); ok && (got != start || size >= 0 && size != f.meta.Res.Size) {
+			return NewRequestError(resp.StatusCode)
+		}
+		return nil
+	}
+
+	f.connMu.Lock()
+	defer f.connMu.Unlock()
+	if conn.source > 0 || len(f.connections) != 1 || resp.ContentLength != f.meta.Res.Size {
+		return NewRequestError(resp.StatusCode)
+	}
+	f.noRanges = true
+	conn.Chunk.Begin = 0
+	conn.Chunk.Downloaded = 0
+	conn.Downloaded = 0
+	conn.speed = 0
+	conn.lastSpeedCheck = 0
+	return nil
+}
+
 // downloadChunkOnce performs a single HTTP request for the current chunk without retrying.
 // If the redirect URL fails with an expiration-related error (401, 403, 410),
 // it will automatically retry with the original URL and update the redirect URL on success.
@@ -1247,6 +1308,7 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 	// Read chunk boundaries under lock to get a consistent snapshot
 	// This protects against concurrent modification by helpOtherConnection
 	f.connMu.Lock()
+	f.resetConnectionForRestart(conn)
 	if f.meta.Res.Range && conn.Chunk.remain() <= 0 {
 		f.connMu.Unlock()
 		return nil
@@ -1277,13 +1339,6 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 		return err
 	}
 
-	// A mirror answering a range with the whole file would write its start
-	// at the chunk's offset.
-	if source > 0 && f.meta.Res.Range && resp.StatusCode == base.HttpCodeOK {
-		resp.Body.Close()
-		return NewRequestError(resp.StatusCode)
-	}
-
 	if resp.StatusCode != base.HttpCodeOK && resp.StatusCode != base.HttpCodePartialContent {
 		resp.Body.Close()
 		originalErr := NewRequestError(resp.StatusCode)
@@ -1312,6 +1367,12 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 	}
 	defer resp.Body.Close()
 
+	if f.meta.Res.Range {
+		if err := f.checkRange(conn, resp, rangeStart); err != nil {
+			return err
+		}
+	}
+
 	// Record successful connection time for adaptive timeout
 	f.updateMaxConnTime(time.Since(connStartTime))
 
@@ -1330,6 +1391,7 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 	}
 
 	reader := NewTimeoutReader(resp.Body, readTimeout, reqCancel)
+	received := false
 	for {
 		if conn.ctx.Err() != nil {
 			return conn.ctx.Err()
@@ -1337,6 +1399,7 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 
 		n, err := reader.Read(buf)
 		if n > 0 {
+			received = true
 			finished := false
 			var writeOffset int64
 
@@ -1394,10 +1457,19 @@ func (f *Fetcher) downloadChunkOnce(conn *connection, client *http.Client, buf [
 		}
 
 		if err != nil {
-			if err == io.EOF {
-				return nil
+			if err != io.EOF {
+				return err
 			}
-			return err
+			f.connMu.Lock()
+			short := f.meta.Res.Range && conn.Chunk.remain() > 0
+			f.connMu.Unlock()
+			switch {
+			case !short:
+				return nil
+			case !received:
+				return NewRequestError(resp.StatusCode)
+			}
+			return errShortRange
 		}
 	}
 }
@@ -1509,6 +1581,7 @@ func (f *Fetcher) runConnectionFallback(conn *connection) {
 		}
 
 		f.connMu.Lock()
+		f.resetConnectionForRestart(conn)
 		conn.State = connConnecting
 		f.connMu.Unlock()
 

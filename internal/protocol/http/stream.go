@@ -147,7 +147,7 @@ func (f *Fetcher) focus(pos int64) {
 	}
 	f.connMu.Lock()
 	defer f.connMu.Unlock()
-	if f.ctx == nil || f.ctx.Err() != nil {
+	if f.noRanges || f.ctx == nil || f.ctx.Err() != nil {
 		return
 	}
 	owner := f.missingAtLocked(pos)
