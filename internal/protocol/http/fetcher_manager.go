@@ -3,7 +3,6 @@ package http
 import (
 	"net/url"
 	"path"
-	"slices"
 
 	"github.com/GopeedLab/gopeed/internal/fetcher"
 	"github.com/GopeedLab/gopeed/pkg/base"
@@ -76,9 +75,15 @@ func (fm *FetcherManager) Store(f fetcher.Fetcher) (data any, err error) {
 	_f.redirectLock.Lock()
 	redirectURL := _f.redirectURL
 	_f.redirectLock.Unlock()
-	// The download loop appends to connections while the task is saved.
+	// The connections go on, and share out their ranges anew, while the caller
+	// writes out what it got here.
 	_f.connMu.Lock()
-	connections := slices.Clone(_f.connections)
+	connections := make([]*connection, len(_f.connections))
+	for i, c := range _f.connections {
+		saved, chunk := *c, *c.Chunk
+		saved.Chunk = &chunk
+		connections[i] = &saved
+	}
 	_f.connMu.Unlock()
 	return &fetcherData{
 		Connections: connections,
