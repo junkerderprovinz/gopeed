@@ -5,12 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,18 +16,12 @@ import (
 	"github.com/GopeedLab/gopeed/internal/controller"
 	"github.com/GopeedLab/gopeed/internal/fetcher"
 	"github.com/GopeedLab/gopeed/pkg/base"
-	"github.com/GopeedLab/gopeed/pkg/netbind"
 	"github.com/GopeedLab/gopeed/pkg/protocol/bt"
 	"github.com/GopeedLab/gopeed/pkg/util"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
-	"golang.org/x/time/rate"
 )
-
-// uploadBurst must not be smaller than a peer request, anacrolix panics when a
-// limited upload cannot reserve a whole request.
-const uploadBurst = 1 << 20
 
 var (
 	cfg       *torrent.ClientConfig
@@ -38,8 +29,6 @@ var (
 	lock      sync.Mutex
 	closeCtx  context.Context
 	closeFunc func()
-	// uploadLimiter is shared by every client, so a new limit reaches running torrents.
-	uploadLimiter = rate.NewLimiter(rate.Inf, uploadBurst)
 )
 
 type Fetcher struct {
@@ -55,8 +44,6 @@ type Fetcher struct {
 	torrentDropCtx  context.Context
 	torrentDropFunc func()
 	uploadDoneCh    chan any
-
-	streams streams
 }
 
 func (f *Fetcher) Setup(ctl *controller.Controller) {
@@ -73,121 +60,44 @@ func (f *Fetcher) Setup(ctl *controller.Controller) {
 	return
 }
 
-// initClient must be called with lock held.
 func (f *Fetcher) initClient() (err error) {
+	lock.Lock()
+	defer lock.Unlock()
+
 	if client != nil {
 		return
+	}
+	if closeCtx == nil {
+		closeCtx, closeFunc = context.WithCancel(context.Background())
 	}
 
 	cfg = torrent.NewDefaultClientConfig()
 	cfg.Seed = true
 	cfg.Bep20 = fmt.Sprintf("-GP%s-", parseBep20())
 	cfg.ExtendedHandshakeClientVersion = fmt.Sprintf("Gopeed %s", base.Version)
-	cfg.NoDHT = f.config.DisableDHT
-	cfg.DisablePEX = f.config.DisablePEX
-	cfg.UploadRateLimiter = uploadLimiter
-	// Every torrent gets storage of its own (see addTorrentSpec). The client's
-	// default would open a piece completion database in the working directory,
-	// which is often not writable.
-	cfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: cfg.DataDir})
-
-	// Every socket comes from the binder, so binding to an interface or
-	// leaving it applies to running torrents too. UPnP talks to the router
-	// of the local network, so it stays off on a client built bound. WebRTC
-	// opens sockets of its own that the binder never sees, and a client built
-	// unbound keeps them after it is bound, so it is never on.
-	binder.SetInterface(f.config.Interface)
-	builtFor = f.config.Interface
-	bound := f.config.Interface != ""
-	cfg.DisableIPv4, cfg.DisableIPv6 = familiesOff(binder.State())
-	cfg.NoDefaultPortForwarding = bound
-	cfg.DisableWebtorrent = true
-	proxy := f.ctl.GetProxy(f.meta.Req.Proxy)
-	cfg.HTTPProxy = func(r *http.Request) (*url.URL, error) {
-		// A proxy would dial the tracker itself, past the interface.
-		if proxy == nil || binder.State().Interface != "" {
-			return nil, nil
-		}
-		return proxy(r)
+	cfg.ListenPort = f.config.ListenPort
+	cfg.HTTPProxy = f.ctl.GetProxy(f.meta.Req.Proxy)
+	dnsResolver := &DnsCacheResolver{RefreshTimeout: 5 * time.Minute}
+	cfg.TrackerDialContext = dnsResolver.DialContext
+	client, err = torrent.NewClient(cfg)
+	if err != nil {
+		return
 	}
-	// Names resolve where the sockets go, so a tunnel's traffic does not
-	// announce its trackers to the system's name servers.
-	dnsResolver := &DnsCacheResolver{RefreshTimeout: 5 * time.Minute, Dial: binder.DialContext}
-	dnsResolver.resolver.Resolver = binder
-	cfg.TrackerLookupHost = binder.LookupHost
-	cfg.DhtStartingNodes = dhtStartingNodes
-	cfg.TrackerDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if !binder.State().Up {
-			return nil, netbind.ErrDown
-		}
-		return dnsResolver.DialContext(ctx, network, addr)
-	}
-	// The client panics when it cannot open a tracker's socket. These open
-	// even while the interface is down or has no address of the family, and
-	// follow it when it changes.
-	cfg.TrackerListenPacket = binder.ListenPacket
-	cfg.HTTPDialContext = binder.DialContext
-	cfg.ListenPacket = func(network, addr string) (net.PacketConn, error) {
-		_, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		p, err := strconv.Atoi(port)
-		if err != nil {
-			return nil, err
-		}
-		pc, err := binder.PacketConn(network, p)
-		if err == nil {
-			peerPackets = append(peerPackets, pc)
-		}
-		return pc, err
-	}
-	// The client's own TCP sockets cannot move to another address, so it
-	// gets the binder's instead.
-	cfg.DisableTCP = true
-	// A free port can be taken before it is listened on, so a picked port
-	// is tried more than once, as the client does with its own.
-	for try := 0; ; try++ {
-		if peerListeners, cfg.ListenPort, err = listenPeers(f.config.ListenPort); err == nil {
-			if client, err = torrent.NewClient(cfg); err == nil {
-				break
-			}
-			closePeerListeners()
-		}
-		if f.config.ListenPort != 0 || try == 4 {
-			return
-		}
-	}
-	for _, l := range peerListeners {
-		client.AddListener(l)
-		client.AddDialer(torrent.NetworkDialer{
-			Network: l.network,
-			// The peer protocol keeps its own connections alive.
-			Dialer: netbind.Dialer{Binder: binder, KeepAlive: -1, NoLinger: true},
-		})
-	}
-
-	liveClient.Store(client)
 
 	closeCtx, closeFunc = context.WithCancel(context.Background())
-	// Pass closeCtx by value, closeClient may reset it before the goroutine runs.
-	go dnsResolver.Run(closeCtx)
+	go func() {
+		dnsResolver.Run(closeCtx)
+	}()
 	return
 }
 
 func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
-	return f.ResolveContext(context.Background(), req, opts)
-}
-
-// ResolveContext closes the fetcher, which drops its torrent, when ctx ends
-// before the torrent's file list has arrived.
-func (f *Fetcher) ResolveContext(ctx context.Context, req *base.Request, opts *base.Options) error {
 	f.meta.Req = req
 	f.meta.Opts = opts
 	if f.meta.Opts == nil {
 		f.meta.Opts = &base.Options{}
 	}
-	if err := f.addTorrent(ctx, req, false); err != nil {
+	if err := f.addTorrent(req, false); err != nil {
 		return err
 	}
 	f.updateRes()
@@ -196,7 +106,7 @@ func (f *Fetcher) ResolveContext(ctx context.Context, req *base.Request, opts *b
 
 func (f *Fetcher) Start() (err error) {
 	if !f.torrentReady.Load() {
-		if err = f.addTorrent(context.Background(), f.meta.Req, false); err != nil {
+		if err = f.addTorrent(f.meta.Req, false); err != nil {
 			return
 		}
 	}
@@ -233,11 +143,8 @@ func (f *Fetcher) Close() (err error) {
 	f.safeDrop()
 	f.torrentDropFunc()
 	f.uploadDoneCh <- nil
-
-	lock.Lock()
-	defer lock.Unlock()
-	if client != nil && len(client.Torrents()) == 0 {
-		err = doCloseClient()
+	if len(client.Torrents()) == 0 {
+		err = closeClient()
 	}
 	return nil
 }
@@ -258,7 +165,7 @@ func (f *Fetcher) Meta() *fetcher.FetcherMeta {
 func (f *Fetcher) Stats() any {
 	var stats torrent.TorrentStats
 	if f.torrent != nil {
-		stats = f.torrentStats()
+		stats = f.torrent.Stats()
 	} else {
 		stats = torrent.TorrentStats{}
 	}
@@ -403,7 +310,7 @@ func (f *Fetcher) updateRes() {
 }
 
 func (f *Fetcher) Upload() (err error) {
-	return f.addTorrent(context.Background(), f.meta.Req, true)
+	return f.addTorrent(f.meta.Req, true)
 }
 
 func (f *Fetcher) doUpload(fromUpload bool) {
@@ -483,16 +390,11 @@ func (f *Fetcher) WaitUpload() (err error) {
 	return nil
 }
 
-func (f *Fetcher) addTorrent(ctx context.Context, req *base.Request, fromUpload bool) (err error) {
-	// anacrolix/torrent panics on input it takes for impossible, and Start
-	// and Upload call this on the downloader's own goroutines, where a panic
-	// ends the process.
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("the torrent library refused this torrent: %v", r)
-		}
-	}()
+func (f *Fetcher) addTorrent(req *base.Request, fromUpload bool) (err error) {
 	if err = base.ParseReqExtra[bt.ReqExtra](req); err != nil {
+		return
+	}
+	if err = f.initClient(); err != nil {
 		return
 	}
 	schema := util.ParseSchema(req.URL)
@@ -544,7 +446,15 @@ func (f *Fetcher) addTorrent(ctx context.Context, req *base.Request, fromUpload 
 			return
 		}
 	}
-	if err = f.addTorrentSpec(spec); err != nil {
+	spec.Storage = storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir: cfg.DataDir,
+		TorrentDirMaker: func(baseDir string, info *metainfo.Info, infoHash metainfo.Hash) string {
+			return f.meta.Opts.Path
+		},
+		FilePathMaker: confinedFilePath,
+	})
+	f.torrent, _, err = client.AddTorrentSpec(spec)
+	if err != nil {
 		return
 	}
 
@@ -573,34 +483,10 @@ func (f *Fetcher) addTorrent(ctx context.Context, req *base.Request, fromUpload 
 			f.torrent.AddTrackers(announceList)
 		}
 	}
-	select {
-	case <-f.torrent.GotInfo():
-	case <-ctx.Done():
-		f.Close()
-		return ctx.Err()
-	}
+	<-f.torrent.GotInfo()
 	f.torrentReady.Store(true)
 
 	go f.doUpload(fromUpload)
-	return
-}
-
-// addTorrentSpec holds lock until the torrent is added, so the client cannot be closed as idle in between.
-func (f *Fetcher) addTorrentSpec(spec *torrent.TorrentSpec) (err error) {
-	lock.Lock()
-	defer lock.Unlock()
-
-	if err = f.initClient(); err != nil {
-		return
-	}
-	spec.Storage = storage.NewFileOpts(storage.NewFileClientOpts{
-		ClientBaseDir: cfg.DataDir,
-		TorrentDirMaker: func(baseDir string, info *metainfo.Info, infoHash metainfo.Hash) string {
-			return f.meta.Opts.Path
-		},
-		FilePathMaker: confinedFilePath,
-	})
-	f.torrent, _, err = client.AddTorrentSpec(spec)
 	return
 }
 
@@ -646,20 +532,11 @@ func closeClient() error {
 	lock.Lock()
 	defer lock.Unlock()
 
-	return doCloseClient()
-}
-
-// doCloseClient must be called with lock held.
-func doCloseClient() error {
 	if closeFunc != nil {
 		closeFunc()
 	}
 	if client != nil {
-		liveClient.Store(nil)
 		errs := client.Close()
-		// The client leaves listeners it was handed to their owner.
-		closePeerListeners()
-		binder.SetInterface("")
 		if len(errs) > 0 {
 			return errs[0]
 		}
@@ -746,40 +623,6 @@ func (fm *FetcherManager) Restore() (v any, f func(meta *fetcher.FetcherMeta, v 
 
 func (fm *FetcherManager) Close() error {
 	return closeClient()
-}
-
-// ApplyConfig sets the upload limit, the network interface and the listening port
-// on running torrents. DHT and PEX are fixed when the client is built, and so are
-// UPnP and the address families, which follow the interface; an idle client
-// is closed and rebuilt by the next task.
-func (fm *FetcherManager) ApplyConfig(getConfig func(v any)) {
-	var c config
-	getConfig(&c)
-
-	if c.UploadLimit > 0 {
-		uploadLimiter.SetLimit(rate.Limit(c.UploadLimit))
-	} else {
-		uploadLimiter.SetLimit(rate.Inf)
-	}
-
-	lock.Lock()
-	defer lock.Unlock()
-	// Not before a client exists: one built later binds as it starts, and an
-	// earlier binder would watch the interface for nothing.
-	if client == nil {
-		return
-	}
-	binder.SetInterface(c.Interface)
-	if len(client.Torrents()) > 0 {
-		if c.ListenPort != 0 && cfg.ListenPort != c.ListenPort {
-			movePeerPort(c.ListenPort)
-		}
-		return
-	}
-	if (c.ListenPort != 0 && cfg.ListenPort != c.ListenPort) || cfg.NoDHT != c.DisableDHT || cfg.DisablePEX != c.DisablePEX ||
-		builtFor != c.Interface {
-		doCloseClient()
-	}
 }
 
 // parse version to bep20 format, fixed length 4, if not enough, fill 0
