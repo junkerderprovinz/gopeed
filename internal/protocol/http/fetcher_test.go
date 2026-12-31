@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	gohttp "net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -249,11 +250,10 @@ func TestFetcher_ResolveKeepsContentDispositionFilename(t *testing.T) {
 	fetcher := buildFetcher()
 	defer fetcher.Pause()
 
-	fetcher.Meta().Opts = &base.Options{
+	err := fetcher.Resolve(&base.Request{URL: server.URL + "/download"}, &base.Options{
 		Name: test.DownloadName,
 		Path: test.Dir,
-	}
-	err := fetcher.Resolve(&base.Request{URL: server.URL + "/download"})
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,11 +273,10 @@ func TestFetcher_ResolvePlainTextFromURL(t *testing.T) {
 	fetcher := buildFetcher()
 	defer fetcher.Pause()
 
-	fetcher.Meta().Opts = &base.Options{
+	err := fetcher.Resolve(&base.Request{URL: server.URL + "/README"}, &base.Options{
 		Name: test.DownloadName,
 		Path: test.Dir,
-	}
-	err := fetcher.Resolve(&base.Request{URL: server.URL + "/README"})
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
