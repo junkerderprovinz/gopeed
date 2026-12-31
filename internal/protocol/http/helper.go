@@ -301,6 +301,20 @@ func parseFilename(contentDisposition string) string {
 	return parseFilenameFallback(contentDisposition)
 }
 
+// usualExtensions names the common ending of types that
+// mime.ExtensionsByType lists in alphabetical order, where .jfif comes before
+// .jpg and .m4v before .mp4.
+var usualExtensions = map[string]string{
+	"audio/mp4":       ".m4a",
+	"audio/mpeg":      ".mp3",
+	"image/jpeg":      ".jpg",
+	"image/tiff":      ".tif",
+	"text/html":       ".html",
+	"video/mp4":       ".mp4",
+	"video/mpeg":      ".mpg",
+	"video/quicktime": ".mov",
+}
+
 // appendFilenameExtension adds a MIME-derived extension when the resolved
 // filename has no usable extension. Some image hosts use opaque path segments
 // that look like extensions, even though the response Content-Type is the
@@ -310,9 +324,9 @@ func appendFilenameExtension(filename, contentType string) string {
 	if err != nil {
 		return filename
 	}
-	// Says nothing about the file type: an extensionless binary (kubectl)
-	// would become .bin.
-	if mediaType == "application/octet-stream" {
+	// Servers send these for any file they do not know, such as kubectl or
+	// README, whose names are complete without an extension.
+	if mediaType == "application/octet-stream" || mediaType == "text/plain" {
 		return filename
 	}
 
@@ -325,9 +339,8 @@ func appendFilenameExtension(filename, contentType string) string {
 	if len(ext) > 1 && len(ext) <= 20 {
 		return filename
 	}
-	// The first registered extension for text/plain is .asc.
-	if mediaType == "text/plain" {
-		return filename + ".txt"
+	if usual, ok := usualExtensions[mediaType]; ok {
+		return filename + usual
 	}
 	return filename + extensions[0]
 }

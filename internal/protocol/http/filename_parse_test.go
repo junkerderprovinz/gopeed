@@ -188,10 +188,22 @@ func TestAppendFilenameExtension(t *testing.T) {
 			want:        "kubectl",
 		},
 		{
-			name:        "uses .txt for plain text",
+			name:        "keeps name for plain text",
 			filename:    "README",
 			contentType: "text/plain; charset=utf-8",
-			want:        "README.txt",
+			want:        "README",
+		},
+		{
+			name:        "uses the usual extension for a picture",
+			filename:    "photo",
+			contentType: "image/jpeg",
+			want:        "photo.jpg",
+		},
+		{
+			name:        "uses the usual extension for a video",
+			filename:    "watch",
+			contentType: "video/mp4",
+			want:        "watch.mp4",
 		},
 		{
 			name:        "ignores unknown content type",

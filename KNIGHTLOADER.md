@@ -21,7 +21,8 @@ KnightLoader pins the branch with a `replace` directive in its `go.mod` that poi
 
 The branch already has these fixes that gopeed made after the release it is based on. When a rebase onto a newer release conflicts in one of them, take upstream's version and keep the test.
 
-- Taken over unchanged: a file extension for links whose URL has none (#1495), faster growth of the connection count (#1530), HTML entities in file names (#1651) and no invented `.bin` or `.asc` (#1673).
+- Taken over: a file extension for links whose URL has none (#1495, #1673), faster growth of the connection count (#1530) and HTML entities in file names (#1651).
+- An added extension is the usual one, `.jpg` and not `.jfif`, and a `text/plain` file such as `README` keeps its name (differs from #1673).
 - A range answered with the whole file, an error page or another part is never written at the range's offset. The only connection of a download starts the file again with a whole answer, and any other wrong answer counts as a failure (#1459).
 - A pause before the first start drops the prefetched bytes from the count as well (#1462).
 - Saving a task works on a copy of the connections and their ranges (part of #1464).

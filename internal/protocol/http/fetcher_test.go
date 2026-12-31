@@ -281,8 +281,8 @@ func TestFetcher_ResolvePlainTextFromURL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := fetcher.meta.Res.Files[0].Name; got != "README.txt" {
-		t.Fatalf("resolved filename = %q, want %q", got, "README.txt")
+	if got := fetcher.meta.Res.Files[0].Name; got != "README" {
+		t.Fatalf("resolved filename = %q, want %q", got, "README")
 	}
 }
 
