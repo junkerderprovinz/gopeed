@@ -131,6 +131,8 @@ func TestKeepsHeaders(t *testing.T) {
 		{"https://example.com/a", "https://example.com.evil.test/b", false},
 		{"http://0.0.1/a", "http://127.0.0.1/a", false},
 		{"http://[::1]/a", "http://[::1]:81/a", true},
+		{"https://bücher.example/a", "https://xn--bcher-kva.example/b", true},
+		{"https://mail.example/a", "https://ma\u0130l.example/b", false},
 	}
 	for _, tt := range tests {
 		link, err := url.Parse(tt.link)

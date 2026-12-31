@@ -20,6 +20,7 @@ import (
 	"github.com/GopeedLab/gopeed/pkg/base"
 	fhttp "github.com/GopeedLab/gopeed/pkg/protocol/http"
 	"github.com/GopeedLab/gopeed/pkg/util"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -258,11 +259,25 @@ func keepsHeaders(link, to *url.URL) bool {
 	if link.Scheme == "https" && to.Scheme != "https" {
 		return false
 	}
-	from, host := strings.ToLower(link.Hostname()), strings.ToLower(to.Hostname())
+	from, err := wireHost(link)
+	if err != nil {
+		return false
+	}
+	host, err := wireHost(to)
+	if err != nil {
+		return false
+	}
 	if from == host {
 		return true
 	}
 	return net.ParseIP(host) == nil && strings.HasSuffix(host, "."+from)
+}
+
+// wireHost is the host name of u as it goes on the wire, which is the form
+// net/http compares.
+func wireHost(u *url.URL) (string, error) {
+	host, err := httpguts.PunycodeHostPort(u.Hostname())
+	return strings.ToLower(host), err
 }
 
 // leaveHeaders drops every header that can hold a login. A site may name its
