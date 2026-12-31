@@ -242,3 +242,39 @@ func TestFetcher_FileWithoutRangesCutOffStartsOver(t *testing.T) {
 		}
 	}
 }
+
+// The response to the resolve can be a part of the file, from a server that
+// always sends one or because the caller's headers ask for a range.
+func TestFetcher_PartialResolveResponseIsNotTakenForTheWholeFile(t *testing.T) {
+	data := randomData(t, 1<<20)
+	for _, tt := range []struct {
+		name       string
+		start, end int
+	}{
+		{"from the start", 0, 99_999},
+		{"from further in", 100_000, 199_999},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(gohttp.HandlerFunc(func(w gohttp.ResponseWriter, r *gohttp.Request) {
+				start, end := requestedRange(t, r)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+				w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+				w.WriteHeader(gohttp.StatusPartialContent)
+				w.Write(data[start : end+1])
+			}))
+			defer srv.Close()
+
+			for _, conns := range []int{1, 4} {
+				got, err := download(t, srv.URL, conns, &http.ReqExtra{Header: map[string]string{
+					"Range": fmt.Sprintf("bytes=%d-%d", tt.start, tt.end),
+				}})
+				if err != nil {
+					t.Fatalf("%d connections: %v", conns, err)
+				}
+				if !bytes.Equal(got, data) {
+					t.Fatalf("%d connections: got %d bytes that differ from the source's %d", conns, len(got), len(data))
+				}
+			}
+		})
+	}
+}

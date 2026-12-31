@@ -429,6 +429,15 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 			res.Size = parse
 		}
 	}
+	// A partial response counts only its own bytes there. The prefetch writes
+	// from the start of the file, so a part from further in is of no use.
+	reusable := true
+	if resp.StatusCode == base.HttpCodePartialContent {
+		if start, _, size, ok := parseContentRange(resp); ok && size > 0 {
+			res.Size = size
+			reusable = start == 0
+		}
+	}
 
 	// Parse last modified time
 	var lastModifiedTime *time.Time
@@ -475,6 +484,9 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 	f.resolveRespLock.Lock()
 	f.resolveResp, f.resolveRespCancel = resp, reqCancel
 	f.resolveRespLock.Unlock()
+	if !reusable {
+		f.closeResolveResp()
+	}
 
 	f.setState(stateResolved)
 
@@ -485,7 +497,7 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 
 	// Start async prefetch in background (only for range-supported resources)
 	// For non-range resources, the response will be used directly in Start
-	if res.Range && res.Size > 0 {
+	if res.Range && reusable {
 		f.prefetchStopCh = make(chan struct{})
 		f.prefetchExitCh = make(chan struct{})
 		go f.asyncPrefetch()
