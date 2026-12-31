@@ -819,7 +819,10 @@ func (d *Downloader) Stats(id string) (sr any, err error) {
 }
 
 func (d *Downloader) doDelete(task *Task, force bool) (err error) {
-	err = func() error {
+	closeTask := func() error {
+		task.deleteLock.Lock()
+		defer task.deleteLock.Unlock()
+
 		if err := d.storage.Delete(bucketTask, task.ID); err != nil {
 			return err
 		}
@@ -828,12 +831,17 @@ func (d *Downloader) doDelete(task *Task, force bool) (err error) {
 		}
 
 		task.statusLock.Lock()
+		task.deleted = true
 		f := task.fetcher
 		task.statusLock.Unlock()
 		if f != nil {
-			if err := f.Close(); err != nil {
-				return err
-			}
+			return f.Close()
+		}
+		return nil
+	}
+	err = func() error {
+		if err := closeTask(); err != nil {
+			return err
 		}
 		if force && task.Meta.Res != nil {
 			if task.Meta.Res.Name != "" {
@@ -1320,9 +1328,9 @@ func (d *Downloader) doStart(task *Task) (err error) {
 		task.lock.Lock()
 		defer task.lock.Unlock()
 
-		// A pause that came after this start can take the lock first. Starting
-		// the fetcher then would leave a paused task downloading.
-		if task.getStatus() != base.DownloadStatusRunning {
+		// A pause or a delete that came after this start can overtake it.
+		// Starting the fetcher then would leave the task downloading.
+		if task.isDeleted() || task.getStatus() != base.DownloadStatusRunning {
 			return nil
 		}
 
@@ -1361,27 +1369,39 @@ func (d *Downloader) doStart(task *Task) (err error) {
 			}
 			task.Meta.Res.CalcSize(task.Meta.Opts.SelectFiles)
 		}
-		task.statusLock.Lock()
-		if needCreate {
-			task.IsCreated = true
+		start := func() (started bool, err error) {
+			task.deleteLock.Lock()
+			defer task.deleteLock.Unlock()
+			if task.deleted {
+				// A resolve that outlived the delete holds its response.
+				return false, task.fetcher.Close()
+			}
+
+			task.statusLock.Lock()
+			if needCreate {
+				task.IsCreated = true
+			}
+			task.Progress.Speed = 0
+			task.timer.Start()
+			task.statusLock.Unlock()
+			if err := task.fetcher.Start(); err != nil {
+				return false, err
+			}
+			task.statusLock.Lock()
+			defer task.statusLock.Unlock()
+			return true, d.saveTask(task)
 		}
-		task.Progress.Speed = 0
-		task.timer.Start()
-		task.statusLock.Unlock()
-		if err := task.fetcher.Start(); err != nil {
-			return err
-		}
-		task.statusLock.Lock()
-		err := d.saveTask(task)
-		task.statusLock.Unlock()
+		started, err := start()
 		if err != nil {
 			return err
 		}
-		d.emit(EventKeyStart, task)
+		if started {
+			d.emit(EventKeyStart, task)
+		}
 		return nil
 	}
 	go func() {
-		if err := handler(); err != nil {
+		if err := handler(); err != nil && !task.isDeleted() {
 			d.doOnError(task, err)
 		}
 	}()
@@ -1412,27 +1432,35 @@ func (d *Downloader) doPause(task *Task) (err error) {
 		task.lock.Lock()
 		defer task.lock.Unlock()
 
-		task.statusLock.Lock()
-		f := task.fetcher
-		task.statusLock.Unlock()
-		if f != nil {
-			if err := f.Pause(); err != nil {
-				return err
+		pause := func() (paused bool, err error) {
+			task.deleteLock.Lock()
+			defer task.deleteLock.Unlock()
+			if task.deleted {
+				return false, nil
 			}
-		}
-		if task.fetcherManager != nil && f != nil {
+
 			task.statusLock.Lock()
-			err := d.saveTask(task)
+			f := task.fetcher
 			task.statusLock.Unlock()
-			if err != nil {
-				return err
+			if f != nil {
+				if err := f.Pause(); err != nil {
+					return false, err
+				}
 			}
-		} else {
-			if err := d.storage.Put(bucketTask, task.ID, task.clone()); err != nil {
-				return err
+			if task.fetcherManager == nil || f == nil {
+				return true, d.storage.Put(bucketTask, task.ID, task.clone())
 			}
+			task.statusLock.Lock()
+			defer task.statusLock.Unlock()
+			return true, d.saveTask(task)
 		}
-		d.emit(EventKeyPause, task)
+		paused, err := pause()
+		if err != nil {
+			return err
+		}
+		if paused {
+			d.emit(EventKeyPause, task)
+		}
 		return nil
 	}
 	go func() {
@@ -1857,6 +1885,7 @@ func initTask(task *Task) {
 
 	task.statusLock = &sync.Mutex{}
 	task.lock = &sync.Mutex{}
+	task.deleteLock = &sync.Mutex{}
 	task.speedArr = make([]int64, 0)
 	task.uploadSpeedArr = make([]int64, 0)
 }

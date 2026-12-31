@@ -34,6 +34,11 @@ type Task struct {
 	timer          *util.Timer
 	statusLock     *sync.Mutex
 	lock           *sync.Mutex
+	// deleteLock is held while the fetcher is started, paused or closed for
+	// good. It is taken before statusLock. Setting deleted takes both, since
+	// clone copies the whole task under statusLock alone.
+	deleteLock     *sync.Mutex
+	deleted        bool
 	speedArr       []int64
 	uploadSpeedArr []int64
 }
@@ -110,6 +115,12 @@ func (t *Task) setStatus(status base.Status) {
 	t.statusLock.Lock()
 	defer t.statusLock.Unlock()
 	t.Status = status
+}
+
+func (t *Task) isDeleted() bool {
+	t.deleteLock.Lock()
+	defer t.deleteLock.Unlock()
+	return t.deleted
 }
 
 // clone takes statusLock, so it must not be called while holding it.
