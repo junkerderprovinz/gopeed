@@ -612,6 +612,9 @@ func (f *Fetcher) cleanupPrefetchFile() {
 		os.Remove(f.prefetchFilePath)
 		f.prefetchFilePath = ""
 	}
+	// A pause drops the file before the first start, which would otherwise
+	// skip bytes nobody copied.
+	f.prefetchSize.Store(0)
 }
 
 func (f *Fetcher) Start() error {
