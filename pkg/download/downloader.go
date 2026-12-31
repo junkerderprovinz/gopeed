@@ -176,7 +176,6 @@ func (d *Downloader) Setup() error {
 			})
 		}
 	}
-	d.applyProtocolConfig()
 
 	// load tasks from storage
 	var tasks []*Task
@@ -406,9 +405,8 @@ func (d *Downloader) Resolve(req *base.Request, opts *base.Options) (rr *Resolve
 }
 
 // ResolveContext is Resolve for a caller that may give up on it. Once ctx
-// ends, a resolve still waiting stops, a result Create has not taken is
-// discarded, and the fetcher lets go of what it holds: for BitTorrent, the
-// torrent, which would otherwise stay in the client.
+// ends, a result Create has not taken is discarded, which stops the prefetch
+// and closes the response it reads.
 func (d *Downloader) ResolveContext(ctx context.Context, req *base.Request, opts *base.Options) (rr *ResolveResult, err error) {
 	rrId, err := gonanoid.New()
 	if err != nil {
@@ -434,11 +432,7 @@ func (d *Downloader) ResolveContext(ctx context.Context, req *base.Request, opts
 	if err != nil {
 		return
 	}
-	if cr, ok := f.(fetcher.ContextResolver); ok {
-		err = cr.ResolveContext(ctx, req, initOpt)
-	} else {
-		err = f.Resolve(req, initOpt)
-	}
+	err = f.Resolve(req, initOpt)
 	if err != nil {
 		return
 	}
@@ -534,7 +528,7 @@ type resolved struct {
 
 // Discard closes the fetcher of a resolve result Create has not taken and
 // returns once it is closed, even when the end of the resolve's context started
-// the close. What the fetcher held, such as a torrent's open files, is free by
+// the close. What the fetcher held, such as its temporary file, is free by
 // then. A created result is left alone.
 func (d *Downloader) Discard(rrId string) {
 	d.fetcherMapLock.Lock()
@@ -1017,19 +1011,7 @@ func (d *Downloader) GetConfig() (*base.DownloaderStoreConfig, error) {
 
 func (d *Downloader) PutConfig(v *base.DownloaderStoreConfig) error {
 	d.cfg.DownloaderStoreConfig = v
-	d.applyProtocolConfig()
 	return d.storage.Put(bucketConfig, "config", v)
-}
-
-func (d *Downloader) applyProtocolConfig() {
-	for _, fm := range d.cfg.FetchManagers {
-		if cfm, ok := fm.(fetcher.ConfigurableFetcherManager); ok {
-			name := fm.Name()
-			cfm.ApplyConfig(func(v any) {
-				d.getProtocolConfig(name, v)
-			})
-		}
-	}
 }
 
 func (d *Downloader) getProtocolConfig(name string, v any) bool {

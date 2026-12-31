@@ -33,14 +33,6 @@ type Fetcher interface {
 	Wait() error
 }
 
-// ContextResolver is an optional extension for fetchers whose Resolve can wait
-// a long time, such as a magnet waiting for its file list.
-type ContextResolver interface {
-	// ResolveContext is Resolve that gives up once ctx ends and lets go of
-	// what it holds.
-	ResolveContext(ctx context.Context, req *base.Request, opts *base.Options) error
-}
-
 type Uploader interface {
 	Upload() error
 	UploadedBytes() int64
@@ -156,12 +148,6 @@ type FetcherManager interface {
 // shared client state outside individual task fetchers.
 type StatefulFetcherManager interface {
 	SetStateStore(store ProtocolStateStore)
-}
-
-// ConfigurableFetcherManager is an optional extension for protocols that apply
-// config changes to shared client state without waiting for a new task.
-type ConfigurableFetcherManager interface {
-	ApplyConfig(getConfig func(v any))
 }
 
 // ProtocolStateStore persists shared protocol state for a fetcher manager.
