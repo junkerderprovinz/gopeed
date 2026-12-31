@@ -725,26 +725,26 @@ func (f *Fetcher) doStart() error {
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 
 	// Create downloadLoop lifecycle channel
-	f.downloadLoopDone = make(chan struct{})
+	done := make(chan struct{})
+	f.downloadLoopDone = done
 
 	// Start download
 	f.setState(stateSlowStart)
-	go f.downloadLoop()
+	go f.downloadLoop(done)
 
 	return nil
 }
 
-func (f *Fetcher) downloadLoop() {
+// downloadLoop closes done when it exits. A retry replaces f.downloadLoopDone
+// as soon as Wait has returned, which is before that.
+func (f *Fetcher) downloadLoop(done chan struct{}) {
 	defer func() {
 		// Update file last modified time before closing
 		if f.config.UseServerCtime && f.meta.Res.Files[0].Ctime != nil {
 			setft.SetFileTime(f.meta.SingleFilepath(), time.Now(), *f.meta.Res.Files[0].Ctime, *f.meta.Res.Files[0].Ctime)
 		}
 
-		// Signal that downloadLoop has exited
-		if f.downloadLoopDone != nil {
-			close(f.downloadLoopDone)
-		}
+		close(done)
 	}()
 
 	// Check if this is a resume or fresh start
